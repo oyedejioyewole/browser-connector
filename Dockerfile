@@ -1,6 +1,6 @@
 # Camoufox Connector - Multi-stage Docker build
 # Apify + Python + Playwright + Camoufox base image
-FROM apify/actor-python-playwright-camoufox:latest@sha256:bbb5d862af5873943584c2a0216bac5c33608e6eda19f10a213e61bf29b4d670
+FROM apify/actor-python-playwright-camoufox:latest@sha256:6d584c35842f33366a6e48f1b4886a8b763422d50dd4173a71b0cf62e1620782
 
 RUN apt-get update && apt-get install -y --no-install-recommends curl socat && rm -rf /var/lib/apt/lists/*
 
