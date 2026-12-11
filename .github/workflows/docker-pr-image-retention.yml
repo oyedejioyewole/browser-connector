@@ -1,0 +1,35 @@
+name: Clean up closed PR Docker images
+
+on:
+  pull_request:
+    branches: [edge]
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to preview cleanup for
+        required: true
+        type: number
+
+permissions:
+  packages: write
+
+jobs:
+  cleanup:
+    name: Delete closed PR image tags
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      PR_NUMBER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number || inputs.pr_number }}
+    steps:
+      # Requires this repository to have Admin access to the GHCR package.
+      - name: Delete PR image tags
+        uses: vndroid/ghcr-io-vacuum-action@b2403c2c44f3d8bda57d64794ecedec37d8367f7 # v1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          packages: ${{ github.event.repository.name }}
+          delete-tags: '^pr-${{ env.PR_NUMBER }}(-[0-9a-f]{40})?$'
+          exclude-tags: '^(edge|latest)$'
+          use-regex: true
+          delete-untagged: false
+          dry-run: ${{ github.event_name == 'workflow_dispatch' }}
