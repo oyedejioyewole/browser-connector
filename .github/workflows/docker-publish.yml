@@ -32,21 +32,88 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # Gate the release on the full test + lint suite. If anything fails, the build
-  # and GitHub Container Registry publish below never run.
+  # Match the pushed tree to the PR image so a merge can promote it without rebuilding.
+  plan:
+    name: Plan build or promote
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      pull-requests: read
+    outputs:
+      tree: ${{ steps.plan.outputs.tree }}
+      pr: ${{ steps.plan.outputs.pr }}
+      promote: ${{ steps.plan.outputs.promote }}
+      digest: ${{ steps.plan.outputs.digest }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log into registry ${{ env.REGISTRY }}
+        if: github.event_name == 'push'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fingerprint source and find tested PR image
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        run: |
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          pr=""
+          promote=false
+          digest=""
+
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            pr_info="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq 'map(select(.merged_at != null and .base.ref == "edge")) | first // {} | [.number // "", .head.repo.full_name // ""] | @tsv')"
+            IFS=$'\t' read -r pr head_repo <<< "$pr_info"
+
+            if [ -n "$pr" ] && [ "$head_repo" = "$GITHUB_REPOSITORY" ]; then
+              source="$IMAGE:pr-$pr-$tree"
+              if manifest="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$source" 2>/dev/null)"; then
+                digest="$(printf '%s' "$manifest" | jq -r '.digest // empty')"
+                if [ -n "$digest" ]; then
+                  promote=true
+                fi
+              fi
+
+              if [ "$promote" != true ]; then
+                echo "No tested PR image found for merged PR $pr and tree $tree; falling back to a build" >&2
+              fi
+            fi
+          fi
+
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "promote=$promote" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  # Promoted images already passed this suite; run it before any fallback build.
   test:
     name: Test suite
+    needs: plan
+    if: needs.plan.outputs.promote != 'true'
     uses: ./.github/workflows/tests.yml
 
   build:
     name: Build, smoke test, and publish Docker image
-    needs: test
+    needs: [plan, test]
+    if: needs.plan.outputs.promote != 'true'
     runs-on: ubuntu-latest
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     permissions:
       contents: read
       packages: write
+    env:
+      PUBLISH: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
     steps:
       - name: Checkout repository
@@ -68,8 +135,7 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=ref,event=branch
-            type=ref,event=pr
-            type=raw,value=pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }},enable=${{ github.event_name == 'pull_request' }}
+            type=raw,value=pr-${{ github.event.pull_request.number }}-${{ needs.plan.outputs.tree }},enable=${{ github.event_name == 'pull_request' }}
             type=raw,value=latest,enable=${{ github.event_name == 'push' }}
 
       # Load locally so the healthcheck runs before any image is published.
@@ -87,7 +153,7 @@ jobs:
 
       - name: Start image for healthcheck
         env:
-          IMAGE_TAG: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || 'edge' }}
+          IMAGE_TAG: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, needs.plan.outputs.tree) || 'edge' }}
         run: docker run --detach --name browser-connector-smoke --publish 127.0.0.1:8080:8080 --env CAMOUFOX_POOL_SIZE=1 "$IMAGE_TAG"
 
       - name: Check image health
@@ -110,7 +176,7 @@ jobs:
           fi
 
       - name: Log into registry ${{ env.REGISTRY }}
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: env.PUBLISH == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -119,7 +185,7 @@ jobs:
 
       - name: Publish image tags
         id: push
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: env.PUBLISH == 'true'
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
@@ -134,12 +200,14 @@ jobs:
 
   sign:
     name: Sign and verify published image
-    if: github.event_name == 'push'
-    needs: build
+    if: ${{ !cancelled() && github.event_name == 'push' && (needs.build.result == 'success' || needs.promote.result == 'success') }}
+    needs: [build, promote]
     runs-on: ubuntu-latest
     permissions:
       packages: write
       id-token: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}@${{ needs.build.outputs.digest || needs.promote.outputs.digest }}
 
     steps:
       # https://github.com/sigstore/cosign-installer
@@ -156,15 +224,65 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Sign image digest
-        env:
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
         run: cosign sign --yes "$IMAGE"
 
       - name: Verify image signature
-        env:
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
         run: |
           cosign verify \
             --certificate-identity "${GITHUB_SERVER_URL}/${GITHUB_WORKFLOW_REF}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             "$IMAGE"
+
+  # Re-tag the image built and tested by the PR, without rebuilding it.
+  promote:
+    name: Promote tested image to edge
+    if: github.event_name == 'push' && needs.plan.outputs.promote == 'true'
+    needs: plan
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.promote.outputs.digest }}
+    permissions:
+      packages: write
+
+    steps:
+      - name: Log into registry ${{ env.REGISTRY }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Re-tag tested image as edge and latest
+        id: promote
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          SOURCE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.plan.outputs.digest }}
+        run: |
+          docker buildx imagetools create --tag "$IMAGE:edge" --tag "$IMAGE:latest" "$SOURCE"
+          digest="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$IMAGE:edge" | jq -r '.digest // empty')"
+          if [ -z "$digest" ]; then
+            echo "Could not read the promoted image digest" >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  # Delete temporary tags only after their image has been promoted.
+  cleanup:
+    name: Delete promoted PR image tags
+    needs: [plan, promote]
+    if: needs.plan.outputs.promote == 'true' && needs.promote.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+
+    steps:
+      # Requires this repository to have Admin access to the GHCR package.
+      - name: Delete PR image tags
+        uses: vndroid/ghcr-io-vacuum-action@b2403c2c44f3d8bda57d64794ecedec37d8367f7 # v1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          packages: ${{ github.event.repository.name }}
+          delete-tags: "^pr-${{ needs.plan.outputs.pr }}(-[0-9a-f]{40})?$"
+          use-regex: true
+          delete-untagged: false
+          dry-run: false
